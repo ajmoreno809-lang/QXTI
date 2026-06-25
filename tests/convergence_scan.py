@@ -6,6 +6,7 @@ import csv
 import subprocess
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -75,6 +76,15 @@ def _base_output_dir(config_path: Path, workflow: str, output_root: Path | None)
         return output_root
     stem = config_path.stem.replace("inputParams.", "").replace("inputParams", "default")
     return Path("outputs") / "convergence" / stem / workflow
+
+
+def _default_global_summary_paths(config_path: Path, workflow: str) -> tuple[Path | None, Path | None]:
+    normalized = str(config_path).replace("\\", "/")
+    if workflow == "hhg" and "graphene_bilayer" in normalized:
+        summary = Path("convergence_points/graphene_bilayer/hhg/summary_pc1.csv")
+        plot = summary.with_name(f"{summary.stem}_plot.png")
+        return summary, plot
+    return None, None
 
 
 def _set_common_grid(parser: configparser.ConfigParser, *, nk: int, dt: float) -> None:
@@ -268,6 +278,102 @@ def _write_summary(path: Path, rows: list[dict[str, object]]) -> None:
         writer.writerows(rows)
 
 
+def _load_summary(path: Path) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            rows.append(row)
+    return rows
+
+
+def _merge_summary_rows(path: Path, new_rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    if path.exists():
+        existing_rows = _load_summary(path)
+        merged = {row["label"]: row for row in existing_rows}
+    else:
+        merged = {}
+
+    for row in new_rows:
+        merged[row["label"]] = row
+
+    merged_rows = sorted(
+        merged.values(),
+        key=lambda row: (float(row["dt"]), int(row["nk"])),
+    )
+    _write_summary(path, merged_rows)
+    return merged_rows
+
+
+def _parse_reference_label(label: str) -> tuple[int, float] | None:
+    try:
+        prefix, dt_part = label.split("_dt", 1)
+        nk = int(prefix.lstrip("Nk"))
+        dt = float(dt_part.replace("p", "."))
+        return nk, dt
+    except Exception:
+        return None
+
+
+def _plot_global_summary(
+    rows: list[dict[str, object]],
+    output_path: Path,
+    *,
+    reference_label: str | None,
+    tolerance: float,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    if not rows:
+        raise ValueError("No rows available to plot for the global summary.")
+
+    reference_labels = sorted({row["reference_label"] for row in rows})
+    use_all_rows = reference_label is None
+    if reference_label is None:
+        if len(reference_labels) > 1:
+            reference_label = None
+        else:
+            reference_label = reference_labels[0]
+
+    if reference_label is not None:
+        filtered = [row for row in rows if row["reference_label"] == reference_label]
+        if not filtered:
+            raise ValueError(
+                f"Reference label '{reference_label}' not found in merged summary."
+            )
+        title_ref = reference_label
+    else:
+        filtered = rows
+        title_ref = ", ".join(reference_labels)
+
+    filtered.sort(key=lambda row: (float(row["dt"]), int(row["nk"])))
+    dt_values = sorted({float(row["dt"]) for row in filtered})
+    fig, ax = plt.subplots(figsize=(9.0, 5.0))
+    for dt in dt_values:
+        subset = [row for row in filtered if float(row["dt"]) == dt]
+        ax.plot(
+            [int(row["nk"]) for row in subset],
+            [float(row["relative_error"]) for row in subset],
+            marker="o",
+            label=f"dt={dt:g}",
+        )
+
+    ax.set_yscale("log")
+    ax.set_xlabel("Nk per axis")
+    ax.set_ylabel("relative error vs reference")
+    ax.set_title(f"Global HHG convergence ({title_ref})")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.axhline(tolerance, color="tab:red", linestyle="--", linewidth=1.0, label=f"tol={tolerance:g}")
+    ax.legend(title="dt")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=180)
+    plt.close(fig)
+
+
 def _plot_summary(path: Path, rows: list[dict[str, object]], *, tolerance: float) -> list[Path]:
     import matplotlib.pyplot as plt
 
@@ -348,6 +454,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tensor-kind", choices=("chi", "sigma"), default="chi")
     parser.add_argument("--orders", default="all", help="Susceptibility orders to compare, or all.")
     parser.add_argument("--tolerance", type=float, default=1.0e-2, help="Reference line for acceptable error.")
+    parser.add_argument(
+        "--merge-summary",
+        type=Path,
+        default=None,
+        help="Merge the generated summary rows into an existing global summary CSV.",
+    )
+    parser.add_argument(
+        "--global-summary-plot",
+        type=Path,
+        default=None,
+        help="Write a single global plot from the merged summary CSV.",
+    )
+    parser.add_argument(
+        "--plot-reference-label",
+        type=str,
+        default=None,
+        help="Reference label to use when plotting a merged global summary.",
+    )
+    parser.add_argument("--no-global-summary", action="store_true", help="Skip automatic merge/plot for the default global summary file.")
     parser.add_argument("--no-plots", action="store_true")
     return parser
 
@@ -388,6 +513,26 @@ def main(argv: list[str] | None = None) -> int:
         plot_paths = _plot_summary(output_root / "plots", rows, tolerance=float(args.tolerance))
         for path in plot_paths:
             print(f"[convergence] wrote {path}")
+
+    merge_summary_path = args.merge_summary
+    global_plot_path = args.global_summary_plot
+    default_summary_path, default_plot_path = _default_global_summary_paths(input_config, workflow)
+    if merge_summary_path is None and not args.no_global_summary:
+        merge_summary_path = default_summary_path
+        global_plot_path = global_plot_path or default_plot_path
+
+    if merge_summary_path is not None:
+        merged_rows = _merge_summary_rows(merge_summary_path, rows)
+        if global_plot_path is None:
+            global_plot_path = merge_summary_path.with_name(f"{merge_summary_path.stem}_plot.png")
+        _plot_global_summary(
+            merged_rows,
+            global_plot_path,
+            reference_label=args.plot_reference_label,
+            tolerance=float(args.tolerance),
+        )
+        print(f"[convergence] merged global summary into {merge_summary_path}")
+        print(f"[convergence] wrote {global_plot_path}")
 
     return 0
 
