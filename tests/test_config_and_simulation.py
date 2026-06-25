@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 import sys
 from textwrap import dedent
@@ -721,6 +722,27 @@ def test_susceptibility_scan_runner_accepts_special_solver_section_without_cmd(t
     dataset = load_dataset_npz(outputs["xtp_susceptibility_data"])
     assert tuple(int(order) for order in dataset["orders"]) == (1,)
     assert np.asarray(dataset["laser_omega_axis"], dtype=float).shape == (2,)
+
+
+def test_build_cmd_uses_passed_solver_config(tmp_path: Path) -> None:
+    model_path = write_model_file(tmp_path)
+    config_path = write_config_file(tmp_path, model_path)
+    config = QXTIConfig.from_file(config_path)
+    custom_cmd = replace(
+        config.cmd,
+        solver_tolerance=7.0e-3,
+        solver_max_iterations=123,
+        solver_h_min=2.0e-10,
+    )
+    simulation = QXTISimulation(config)
+    cmd = simulation.build_cmd(
+        simulation.build_hamiltonian(),
+        cmd_config=custom_cmd,
+    )
+
+    assert np.isclose(cmd.solver.tolerance, 7.0e-3)
+    assert cmd.solver.max_iterations == 123
+    assert np.isclose(cmd.solver.h_min, 2.0e-10)
 
 
 def test_simulation_can_skip_all_saved_rho_postprocessing_by_config(tmp_path: Path) -> None:

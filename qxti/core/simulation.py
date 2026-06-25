@@ -36,6 +36,7 @@ class QXTISimulation:
     """Orchestrator for Hamiltonian plots and CMD density-matrix runs."""
 
     config: QXTIConfig
+    kgrid: KGrid | None = None
     _STEP_HEARTBEAT_SECONDS = 15.0
 
     @classmethod
@@ -220,6 +221,11 @@ class QXTISimulation:
             ]
         return LaserSystem(lasers, blaser=lcfg.blaser, alaser=lcfg.alaser)
 
+    def _resolve_kgrid(self, hamiltonian: Hamiltonian) -> KGrid:
+        if self.kgrid is not None:
+            return self.kgrid
+        return self.build_kgrid(hamiltonian)
+
     def build_cmd(
         self,
         hamiltonian: Hamiltonian,
@@ -235,10 +241,10 @@ class QXTISimulation:
         return CMD(
             hamiltonian=hamiltonian,
             laser_system=laser_system,
-            kgrid=self.build_kgrid(hamiltonian),
+            kgrid=self._resolve_kgrid(hamiltonian),
             timegrid=timegrid,
             operator_factory=operator_factory,
-            solver=self._build_solver(timegrid),
+            solver=self._build_solver(timegrid, cmd_config=ccfg),
             max_order=ccfg.max_order if max_order is None else int(max_order),
             population_time=ccfg.population_time,
             coherence_time=ccfg.coherence_time,
@@ -948,8 +954,8 @@ class QXTISimulation:
             or (cmd_cfg.save_xtp_dataset and not use_streaming)
         )
 
-    def _build_solver(self, timegrid: TimeGrid) -> Solver:
-        cmd_cfg = self.config.cmd
+    def _build_solver(self, timegrid: TimeGrid, *, cmd_config: CMDConfig | None = None) -> Solver:
+        cmd_cfg = self.config.cmd if cmd_config is None else cmd_config
         solver_name = cmd_cfg.solver.strip().lower()
 
         if solver_name in {"rkf45", "rkf", "fehlberg", "runge_kutta_fehlberg"}:
